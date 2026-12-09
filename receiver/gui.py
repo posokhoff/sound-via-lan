@@ -1,4 +1,4 @@
-"""PySide6 GUI for the LAN audio receiver."""
+"""PySide6 GUI for the LAN audio receiver (window + system tray)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
+from PySide6.QtGui import QAction, QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -18,15 +19,18 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
 from shared.audio_devices import list_devices
 from shared.config import save_config, validate_config
+from shared.tray_icon import make_app_icon, make_status_icon
 from receiver.app import ReceiverService
 
 
@@ -39,10 +43,12 @@ class ReceiverWindow(QMainWindow):
     def __init__(self, cfg: dict[str, Any], config_path: Path | None = None) -> None:
         super().__init__()
         self.setWindowTitle("LAN Audio Receiver")
-        self.resize(520, 440)
+        self.resize(540, 480)
+        self.setWindowIcon(make_app_icon("#00897B"))
         self.cfg = dict(cfg)
         self.config_path = config_path
         self.service: ReceiverService | None = None
+        self._force_quit = False
         self.bridge = StatusBridge()
         self.bridge.message.connect(self._on_status)
         self.bridge.error.connect(self._on_error)
@@ -80,7 +86,11 @@ class ReceiverWindow(QMainWindow):
 
         self.jitter_spin = QSpinBox()
         self.jitter_spin.setRange(0, 1000)
-        self.jitter_spin.setValue(int(self.cfg.get("jitter_ms", 60)))
+        self.jitter_spin.setValue(int(self.cfg.get("jitter_ms", 100)))
+        self.jitter_spin.setToolTip(
+            "Pre-buffer before playback. 80–120 ms is a good balance for video/livestreams; "
+            "raise to 150–200 ms if you hear dropouts on a busy LAN."
+        )
 
         self.volume_spin = QDoubleSpinBox()
         self.volume_spin.setRange(0.0, 2.0)
@@ -94,9 +104,23 @@ class ReceiverWindow(QMainWindow):
         form.addRow("Output device", device_row)
         form.addRow("Sample rate", self.rate_spin)
         form.addRow("Channels", self.channels_spin)
-        form.addRow("Jitter (ms)", self.jitter_spin)
+        form.addRow("Jitter buffer (ms)", self.jitter_spin)
         form.addRow("Volume", self.volume_spin)
         layout.addWidget(form_box)
+
+        hint = QLabel(
+            "Jitter buffer hides short network/CPU stalls. Default 100 ms stays comfortable for video."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        link_row = QHBoxLayout()
+        self.link_dot = QLabel("●")
+        self.link_dot.setStyleSheet("color: #757575; font-size: 18px;")
+        self.link_label = QLabel("Transmitter: idle")
+        link_row.addWidget(self.link_dot)
+        link_row.addWidget(self.link_label, stretch=1)
+        layout.addLayout(link_row)
 
         btns = QHBoxLayout()
         self.start_btn = QPushButton("Start")
@@ -111,7 +135,7 @@ class ReceiverWindow(QMainWindow):
         btns.addWidget(self.save_btn)
         layout.addLayout(btns)
 
-        self.status_label = QLabel("Ready")
+        self.status_label = QLabel("Ready — close window to keep running in tray")
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
 
@@ -123,8 +147,34 @@ class ReceiverWindow(QMainWindow):
         self.timer.setInterval(500)
         self.timer.timeout.connect(self._update_stats)
 
+        self._setup_tray()
         self.refresh_devices()
         self._select_device_from_cfg()
+
+    def _setup_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = None
+            return
+        self.tray = QSystemTrayIcon(make_status_icon(None), self)
+        self.tray.setToolTip("LAN Audio Receiver")
+        menu = QMenu()
+        act_show = QAction("Open settings", self)
+        act_show.triggered.connect(self._show_from_tray)
+        act_start = QAction("Start", self)
+        act_start.triggered.connect(self.start_stream)
+        act_stop = QAction("Stop", self)
+        act_stop.triggered.connect(self.stop_stream)
+        act_quit = QAction("Quit", self)
+        act_quit.triggered.connect(self._quit_app)
+        menu.addAction(act_show)
+        menu.addSeparator()
+        menu.addAction(act_start)
+        menu.addAction(act_stop)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
 
     def refresh_devices(self) -> None:
         current = self.device_combo.currentData()
@@ -145,11 +195,11 @@ class ReceiverWindow(QMainWindow):
         idx = self.device_combo.findData(device_id)
         if idx >= 0:
             self.device_combo.setCurrentIndex(idx)
-        else:
-            for i in range(self.device_combo.count()):
-                if str(device_id).lower() in self.device_combo.itemText(i).lower():
-                    self.device_combo.setCurrentIndex(i)
-                    break
+            return
+        for i in range(self.device_combo.count()):
+            if str(device_id).lower() in self.device_combo.itemText(i).lower():
+                self.device_combo.setCurrentIndex(i)
+                break
 
     def _collect_cfg(self) -> dict[str, Any]:
         cfg = {
@@ -167,6 +217,8 @@ class ReceiverWindow(QMainWindow):
 
     @Slot()
     def start_stream(self) -> None:
+        if self.service is not None:
+            return
         try:
             cfg = self._collect_cfg()
         except ValueError as exc:
@@ -185,6 +237,13 @@ class ReceiverWindow(QMainWindow):
             self.service = None
             return
         self._set_running(True)
+        if self.tray:
+            self.tray.showMessage(
+                "LAN Audio Receiver",
+                f"Listening on {cfg['listen_host']}:{cfg['listen_port']}",
+                QSystemTrayIcon.MessageIcon.Information,
+                2500,
+            )
 
     @Slot()
     def stop_stream(self) -> None:
@@ -193,6 +252,7 @@ class ReceiverWindow(QMainWindow):
             self.service = None
         self._set_running(False)
         self.status_label.setText("Stopped")
+        self._set_link_ui(False)
 
     def _set_running(self, running: bool) -> None:
         self.start_btn.setEnabled(not running)
@@ -209,12 +269,27 @@ class ReceiverWindow(QMainWindow):
             self.jitter_spin,
         ):
             w.setEnabled(not running)
-        # volume stays editable while running
         if running:
             self.timer.start()
         else:
             self.timer.stop()
             self.stats_label.setText("")
+            if self.tray:
+                self.tray.setIcon(make_status_icon(None))
+
+    def _set_link_ui(self, active: bool) -> None:
+        if active:
+            self.link_dot.setStyleSheet("color: #2E7D32; font-size: 18px;")
+            self.link_label.setText("Transmitter: receiving")
+            if self.tray:
+                self.tray.setIcon(make_status_icon(True))
+                self.tray.setToolTip("LAN Audio Receiver — receiving")
+        else:
+            self.link_dot.setStyleSheet("color: #757575; font-size: 18px;")
+            self.link_label.setText("Transmitter: idle")
+            if self.tray and self.service is not None:
+                self.tray.setIcon(make_status_icon(False))
+                self.tray.setToolTip("LAN Audio Receiver — waiting")
 
     @Slot(float)
     def _on_volume_changed(self, value: float) -> None:
@@ -260,19 +335,51 @@ class ReceiverWindow(QMainWindow):
         buf = self.service.player.buffer
         addr = lis.last_addr
         from_s = f"{addr[0]}:{addr[1]}" if addr else "-"
+        active = lis.packets_received > 0 or lis.pings_answered > 0
+        self._set_link_ui(active)
         self.stats_label.setText(
-            f"from={from_s}  pkts={lis.packets_received}  bytes={lis.bytes_received}  "
-            f"depth={buf.depth}  underruns={buf.underruns}  late={buf.late_drops}  "
-            f"filtered={lis.packets_dropped_filter}"
+            f"from={from_s}  pkts={lis.packets_received}  pings={lis.pings_answered}  "
+            f"bytes={lis.bytes_received}  depth={buf.depth}  underruns={buf.underruns}  "
+            f"late={buf.late_drops}  filtered={lis.packets_dropped_filter}"
         )
 
-    def closeEvent(self, event) -> None:  # noqa: N802
+    def _show_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    @Slot()
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self._show_from_tray()
+
+    def _quit_app(self) -> None:
+        self._force_quit = True
         self.stop_stream()
-        super().closeEvent(event)
+        if self.tray:
+            self.tray.hide()
+        QApplication.instance().quit()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._force_quit or self.tray is None:
+            self.stop_stream()
+            event.accept()
+            return
+        event.ignore()
+        self.hide()
+        if self.tray:
+            self.tray.showMessage(
+                "LAN Audio Receiver",
+                "Still running in the tray. Right-click the icon to Quit.",
+                QSystemTrayIcon.MessageIcon.Information,
+                2500,
+            )
 
 
 def run_gui(cfg: dict[str, Any], config_path: Path | None = None) -> int:
     app = QApplication.instance() or QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(make_app_icon("#00897B"))
     win = ReceiverWindow(cfg, config_path=config_path)
     win.show()
     return app.exec()

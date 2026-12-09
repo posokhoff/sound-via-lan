@@ -10,7 +10,10 @@ from typing import Any
 TRANSMITTER_DEFAULTS: dict[str, Any] = {
     "receiver_host": "192.168.1.10",
     "receiver_port": 5005,
-    "source": "loopback",  # "loopback" | "device"
+    # loopback = system/output device mirror; device = microphone/input
+    "source": "loopback",
+    # UI hint only: system | output | microphone | browser
+    "source_mode": "system",
     "device_id": None,
     "sample_rate": 48000,
     "channels": 2,
@@ -25,7 +28,8 @@ RECEIVER_DEFAULTS: dict[str, Any] = {
     "output_device_id": None,
     "sample_rate": 48000,
     "channels": 2,
-    "jitter_ms": 60,
+    # ~100 ms absorbs LAN/WASAPI hiccups; still OK for video/livestreams
+    "jitter_ms": 100,
     "volume": 1.0,
 }
 
@@ -79,6 +83,9 @@ def _validate_transmitter(cfg: dict[str, Any]) -> None:
     source = cfg.get("source")
     if source not in ("loopback", "device"):
         raise ValueError('source must be "loopback" or "device"')
+    mode = cfg.get("source_mode", "system")
+    if mode is not None and mode not in ("system", "output", "microphone", "browser"):
+        raise ValueError('source_mode must be system|output|microphone|browser')
     _validate_audio_common(cfg)
     bind = cfg.get("bind_local_ip", "")
     if bind is not None and not isinstance(bind, str):

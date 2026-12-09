@@ -1,4 +1,4 @@
-"""UDP listener that filters packets by transmitter IP."""
+"""UDP listener that filters packets by transmitter IP and answers keepalives."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import socket
 import threading
 from typing import Callable
 
-from shared.protocol import PacketHeader, unpack_packet
+from shared.protocol import FLAG_PING, FLAG_PONG, PacketHeader, pack_packet, unpack_packet
 
 
 PacketHandler = Callable[[PacketHeader, bytes, tuple[str, int]], None]
@@ -37,6 +37,7 @@ class UdpListener:
         self.packets_dropped_filter = 0
         self.packets_bad = 0
         self.bytes_received = 0
+        self.pings_answered = 0
         self.last_addr: tuple[str, int] | None = None
 
     def _emit(self, msg: str) -> None:
@@ -66,6 +67,7 @@ class UdpListener:
         self.packets_dropped_filter = 0
         self.packets_bad = 0
         self.bytes_received = 0
+        self.pings_answered = 0
         self._thread = threading.Thread(target=self._loop, name="udp-listener", daemon=True)
         self._thread.start()
         filter_msg = self.transmitter_host or "any"
@@ -88,6 +90,23 @@ class UdpListener:
         if not self.transmitter_host:
             return True
         return addr == self.transmitter_host
+
+    def _reply_pong(self, header: PacketHeader, addr: tuple[str, int]) -> None:
+        sock = self._sock
+        if sock is None:
+            return
+        packet = pack_packet(
+            header.seq,
+            header.sample_rate,
+            header.channels,
+            b"",
+            flags=FLAG_PONG,
+        )
+        try:
+            sock.sendto(packet, addr)
+            self.pings_answered += 1
+        except OSError:
+            pass
 
     def _loop(self) -> None:
         assert self._sock is not None
@@ -119,9 +138,16 @@ class UdpListener:
                 continue
 
             header, payload = parsed
+            self.last_addr = (host, port)
+
+            if header.flags & FLAG_PING:
+                self._reply_pong(header, (host, port))
+                continue
+            if header.flags & FLAG_PONG:
+                continue
+
             self.packets_received += 1
             self.bytes_received += len(data)
-            self.last_addr = (host, port)
             if self.on_packet:
                 try:
                     self.on_packet(header, payload, (host, port))

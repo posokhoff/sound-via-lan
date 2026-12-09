@@ -96,7 +96,9 @@ class JitterBuffer:
         need_bytes = frames * self.channels * 2
         with self._lock:
             if not self.started:
-                if len(self._ready) < self.target_frames:
+                # Prime a bit deeper than target to reduce first underruns after start
+                need = max(self.target_frames, 2)
+                if len(self._ready) < need:
                     return np.zeros((frames, self.channels), dtype=np.float32)
                 self.started = True
 

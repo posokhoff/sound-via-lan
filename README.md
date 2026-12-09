@@ -8,9 +8,10 @@ Typical setup: Transmitter on **Windows**, Receiver on **Ubuntu**. Both apps als
 
 ## Features
 
-- Source selection: system loopback or input device / microphone
+- Source modes: all system sound, specific playback device, Virtual Cable / browser routing tip, microphone
+- System tray icon (minimize to tray; Start/Stop/Quit from menu); link status via UDP keepalive (PING/PONG)
 - GUI (PySide6) and headless mode via JSON config
-- Configurable IPs, ports, sample rate, channels, jitter buffer, volume
+- Configurable IPs, ports, sample rate, channels, jitter buffer (~100 ms default for video-friendly smoothness), volume
 - Receiver can filter packets by transmitter IP
 
 ## Requirements
@@ -81,7 +82,8 @@ Without `--config`, the GUI opens with built-in defaults. Use **Save config** to
 | --- | --- |
 | `receiver_host` | IP/hostname of the receiver |
 | `receiver_port` | UDP port (default `5005`) |
-| `source` | `"loopback"` (system audio) or `"device"` (mic / input) |
+| `source` | `"loopback"` (system/output mirror) or `"device"` (mic / input) |
+| `source_mode` | UI hint: `system` / `output` / `browser` / `microphone` |
 | `device_id` | Device index, name substring, or `null` for default |
 | `sample_rate` | e.g. `48000` |
 | `channels` | e.g. `2` |
@@ -97,7 +99,7 @@ Without `--config`, the GUI opens with built-in defaults. Use **Save config** to
 | `transmitter_host` | Accept only this IP; empty = any |
 | `output_device_id` | Output device index/name or `null` |
 | `sample_rate` / `channels` | Initial format (auto-adapts to stream) |
-| `jitter_ms` | Jitter buffer target depth |
+| `jitter_ms` | Jitter buffer target depth (default `100`; try `80–120` for video, `150–200` if dropouts) |
 | `volume` | `0.0`–`2.0` |
 
 Generate defaults:
@@ -121,6 +123,8 @@ UDP packets: 16-byte header + PCM s16le interleaved samples.
 ```
 magic(4)="SVLN" | seq(u32) | sample_rate(u32) | channels(u16) | flags(u16) | pcm...
 ```
+
+Flags: `0` = audio, `1` = PING keepalive, `2` = PONG reply (empty payload; not played).
 
 ## Project layout
 

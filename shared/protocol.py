@@ -10,6 +10,8 @@ HEADER_FORMAT = "!4sIIHH"  # magic, seq, sample_rate, channels, flags
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 
 FLAG_NONE = 0
+FLAG_PING = 1
+FLAG_PONG = 2
 
 
 @dataclass(frozen=True)

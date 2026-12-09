@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import queue
 import sys
 import threading
+import warnings
 from typing import Callable
 
 import numpy as np
@@ -38,6 +40,7 @@ class AudioCapture:
         self.on_error = on_error
         self._stream: sd.InputStream | None = None
         self._thread: threading.Thread | None = None
+        self._send_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self.running = False
         self.frames_captured = 0
@@ -74,7 +77,6 @@ class AudioCapture:
     def _send_float_block(self, indata: np.ndarray) -> None:
         if indata.ndim == 1:
             indata = indata.reshape(-1, 1)
-        # Match configured channel count
         if indata.shape[1] > self.channels:
             indata = indata[:, : self.channels]
         elif indata.shape[1] < self.channels:
@@ -88,12 +90,19 @@ class AudioCapture:
 
     def _start_soundcard(self, microphone) -> None:
         self._backend = "soundcard"
-        # Prefer mic's native channel count when user left stereo default
         mic_ch = int(getattr(microphone, "channels", self.channels) or self.channels)
         channels = self.channels if self.channels > 0 else mic_ch
+        rec_channels = min(channels, mic_ch) if mic_ch > 0 else channels
 
-        def worker() -> None:
-            # WASAPI/COM must be initialized per thread on Windows
+        # Default WASAPI period (~10 ms) overflows easily. Give ~500 ms headroom.
+        wasapi_frames = max(int(self.sample_rate * 0.5), self.blocksize * 16)
+        # ~2.5 s of 20 ms blocks before drop-oldest — smooths short scheduling stalls
+        audio_q: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=128)
+
+        # Prevent console spam from SoundcardRuntimeWarning
+        warnings.filterwarnings("ignore", message="data discontinuity in recording")
+
+        def capture_worker() -> None:
             coinitialized = False
             if sys.platform == "win32":
                 try:
@@ -106,7 +115,8 @@ class AudioCapture:
             try:
                 with microphone.recorder(
                     samplerate=self.sample_rate,
-                    channels=min(channels, mic_ch) if mic_ch > 0 else channels,
+                    channels=rec_channels,
+                    blocksize=wasapi_frames,
                 ) as rec:
                     self.running = True
                     self._emit(
@@ -114,18 +124,38 @@ class AudioCapture:
                         f"@ {self.sample_rate} Hz / {self.channels} ch "
                         f"→ {self.sender.host}:{self.sender.port}"
                     )
+                    pending = np.zeros((0, rec_channels), dtype=np.float32)
                     while not self._stop.is_set():
-                        data = rec.record(numframes=self.blocksize)
+                        # Drain available frames immediately (avoids WASAPI overflow)
+                        data = rec.record(numframes=None)
                         if data is None or len(data) == 0:
+                            self._stop.wait(0.001)
                             continue
-                        try:
-                            self._send_float_block(np.asarray(data, dtype=np.float32))
-                        except Exception as exc:  # noqa: BLE001
-                            self._err(f"Send failed: {exc}")
-                            break
+                        chunk = np.asarray(data, dtype=np.float32)
+                        if chunk.ndim == 1:
+                            chunk = chunk.reshape(-1, 1)
+                        pending = np.concatenate([pending, chunk], axis=0)
+                        while len(pending) >= self.blocksize and not self._stop.is_set():
+                            packet = pending[: self.blocksize]
+                            pending = pending[self.blocksize :]
+                            try:
+                                audio_q.put(packet, timeout=0.05)
+                            except queue.Full:
+                                try:
+                                    audio_q.get_nowait()
+                                except queue.Empty:
+                                    pass
+                                try:
+                                    audio_q.put_nowait(packet)
+                                except queue.Full:
+                                    pass
             except Exception as exc:  # noqa: BLE001
                 self._err(f"Loopback capture failed: {exc}")
             finally:
+                try:
+                    audio_q.put_nowait(None)
+                except queue.Full:
+                    pass
                 self.running = False
                 if coinitialized:
                     try:
@@ -135,9 +165,25 @@ class AudioCapture:
                     except Exception:  # noqa: BLE001
                         pass
 
-        self._thread = threading.Thread(target=worker, name="loopback-capture", daemon=True)
+        def send_worker() -> None:
+            while not self._stop.is_set():
+                try:
+                    item = audio_q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                try:
+                    self._send_float_block(item)
+                except Exception as exc:  # noqa: BLE001
+                    self._err(f"Send failed: {exc}")
+                    break
+
+        self._thread = threading.Thread(target=capture_worker, name="loopback-capture", daemon=True)
+        self._send_thread = threading.Thread(target=send_worker, name="loopback-send", daemon=True)
         self._thread.start()
-        # Wait briefly for recorder open / immediate failure
+        self._send_thread.start()
+
         for _ in range(40):
             if self.running or not self._thread.is_alive():
                 break
@@ -187,6 +233,9 @@ class AudioCapture:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
         self._thread = None
+        if self._send_thread is not None and self._send_thread.is_alive():
+            self._send_thread.join(timeout=2.0)
+        self._send_thread = None
         if self._stream is not None:
             try:
                 self._stream.stop()

@@ -28,6 +28,7 @@ a = Analysis(
         "shared.protocol",
         "shared.config",
         "shared.audio_devices",
+        "shared.tray_icon",
         "receiver",
         "receiver.app",
         "receiver.listener",

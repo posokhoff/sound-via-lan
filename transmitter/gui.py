@@ -1,4 +1,4 @@
-"""PySide6 GUI for the LAN audio transmitter."""
+"""PySide6 GUI for the LAN audio transmitter (window + system tray)."""
 
 from __future__ import annotations
 
@@ -7,9 +7,11 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
+from PySide6.QtGui import QAction, QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -19,15 +21,45 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QSystemTrayIcon,
+    QMenu,
     QVBoxLayout,
     QWidget,
-    QFileDialog,
 )
 
 from shared.audio_devices import list_devices, platform_loopback_hint
 from shared.config import save_config, validate_config
+from shared.tray_icon import make_app_icon, make_status_icon
 from transmitter.app import build_capture
 from transmitter.capture import AudioCapture
+
+# source_mode -> (source, label, hint)
+SOURCE_MODES: list[tuple[str, str, str, str]] = [
+    (
+        "system",
+        "loopback",
+        "All system sound",
+        "Captures everything playing on the default (or selected) output — browser, players, calls.",
+    ),
+    (
+        "output",
+        "loopback",
+        "Specific playback device",
+        "Loopback of one output device. Point a browser/app at that device (or a Virtual Cable) to isolate it.",
+    ),
+    (
+        "browser",
+        "loopback",
+        "Browser / single app (via Virtual Cable)",
+        "Windows cannot capture one app natively here. Route the browser to a Virtual Audio Cable, then pick that cable below.",
+    ),
+    (
+        "microphone",
+        "device",
+        "Microphone / line input",
+        "Captures a physical or virtual input device.",
+    ),
+]
 
 
 class StatusBridge(QObject):
@@ -39,10 +71,12 @@ class TransmitterWindow(QMainWindow):
     def __init__(self, cfg: dict[str, Any], config_path: Path | None = None) -> None:
         super().__init__()
         self.setWindowTitle("LAN Audio Transmitter")
-        self.resize(520, 420)
+        self.resize(560, 520)
+        self.setWindowIcon(make_app_icon())
         self.cfg = dict(cfg)
         self.config_path = config_path
         self.capture: AudioCapture | None = None
+        self._force_quit = False
         self.bridge = StatusBridge()
         self.bridge.message.connect(self._on_status)
         self.bridge.error.connect(self._on_error)
@@ -60,15 +94,16 @@ class TransmitterWindow(QMainWindow):
         self.port_spin.setValue(int(self.cfg.get("receiver_port", 5005)))
 
         self.source_combo = QComboBox()
-        self.source_combo.addItem("System sound (loopback)", "loopback")
-        self.source_combo.addItem("Input device / microphone", "device")
-        idx = 0 if self.cfg.get("source") == "loopback" else 1
-        self.source_combo.setCurrentIndex(idx)
+        for mode, _src, label, _hint in SOURCE_MODES:
+            self.source_combo.addItem(label, mode)
+        mode = str(self.cfg.get("source_mode") or "system")
+        idx = self.source_combo.findData(mode)
+        self.source_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.source_combo.currentIndexChanged.connect(self._on_source_changed)
 
         self.device_combo = QComboBox()
         self.refresh_btn = QPushButton("Refresh devices")
         self.refresh_btn.clicked.connect(self.refresh_devices)
-
         device_row = QHBoxLayout()
         device_row.addWidget(self.device_combo, stretch=1)
         device_row.addWidget(self.refresh_btn)
@@ -85,12 +120,13 @@ class TransmitterWindow(QMainWindow):
         self.block_spin = QSpinBox()
         self.block_spin.setRange(64, 8192)
         self.block_spin.setValue(int(self.cfg.get("blocksize", 960)))
+        self.block_spin.setToolTip("960 ≈ 20 ms at 48 kHz. Larger = fewer glitches, more latency.")
 
         self.bind_edit = QLineEdit(str(self.cfg.get("bind_local_ip") or ""))
 
         form.addRow("Receiver IP", self.host_edit)
         form.addRow("Receiver port", self.port_spin)
-        form.addRow("Source", self.source_combo)
+        form.addRow("Sound source", self.source_combo)
         form.addRow("Device", device_row)
         form.addRow("Sample rate", self.rate_spin)
         form.addRow("Channels", self.channels_spin)
@@ -98,9 +134,17 @@ class TransmitterWindow(QMainWindow):
         form.addRow("Bind local IP", self.bind_edit)
         layout.addWidget(form_box)
 
-        self.hint_label = QLabel(platform_loopback_hint())
+        self.hint_label = QLabel()
         self.hint_label.setWordWrap(True)
         layout.addWidget(self.hint_label)
+
+        link_row = QHBoxLayout()
+        self.link_dot = QLabel("●")
+        self.link_dot.setStyleSheet("color: #757575; font-size: 18px;")
+        self.link_label = QLabel("Receiver: idle")
+        link_row.addWidget(self.link_dot)
+        link_row.addWidget(self.link_label, stretch=1)
+        layout.addLayout(link_row)
 
         btns = QHBoxLayout()
         self.start_btn = QPushButton("Start")
@@ -115,7 +159,7 @@ class TransmitterWindow(QMainWindow):
         btns.addWidget(self.save_btn)
         layout.addLayout(btns)
 
-        self.status_label = QLabel("Ready")
+        self.status_label = QLabel("Ready — close window to keep running in tray")
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
 
@@ -127,24 +171,68 @@ class TransmitterWindow(QMainWindow):
         self.timer.setInterval(500)
         self.timer.timeout.connect(self._update_stats)
 
-        self.refresh_devices()
+        self._setup_tray()
+        self._on_source_changed()
         self._select_device_from_cfg()
+
+    def _setup_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = None
+            return
+        self.tray = QSystemTrayIcon(make_status_icon(None), self)
+        self.tray.setToolTip("LAN Audio Transmitter")
+        menu = QMenu()
+        act_show = QAction("Open settings", self)
+        act_show.triggered.connect(self._show_from_tray)
+        act_start = QAction("Start", self)
+        act_start.triggered.connect(self.start_stream)
+        act_stop = QAction("Stop", self)
+        act_stop.triggered.connect(self.stop_stream)
+        act_quit = QAction("Quit", self)
+        act_quit.triggered.connect(self._quit_app)
+        menu.addAction(act_show)
+        menu.addSeparator()
+        menu.addAction(act_start)
+        menu.addAction(act_stop)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+    def _mode_meta(self) -> tuple[str, str, str, str]:
+        mode = self.source_combo.currentData()
+        for item in SOURCE_MODES:
+            if item[0] == mode:
+                return item
+        return SOURCE_MODES[0]
+
+    @Slot()
+    def _on_source_changed(self) -> None:
+        mode, _src, _label, hint = self._mode_meta()
+        self.hint_label.setText(f"{hint}\n{platform_loopback_hint()}")
+        self.refresh_devices()
 
     def refresh_devices(self) -> None:
         current = self.device_combo.currentData()
         self.device_combo.clear()
+        mode = self.source_combo.currentData()
         self.device_combo.addItem("(default)", None)
-        for d in list_devices("loopback"):
-            self.device_combo.addItem(f"{d.name}", d.index if d.soundcard_id is None else d.index)
-        for d in list_devices("input"):
-            if d.is_loopback and d.backend == "soundcard":
-                continue
-            label = f"[{d.index}] {d.name}"
-            if d.is_loopback:
-                label += " [loopback]"
-            self.device_combo.addItem(label, d.index)
-        for d in list_devices("output"):
-            self.device_combo.addItem(f"[{d.index}] {d.name} (output)", d.index)
+
+        if mode in ("system", "output", "browser"):
+            for d in list_devices("loopback"):
+                self.device_combo.addItem(d.name, d.index if d.soundcard_id is None else d.index)
+            for d in list_devices("output"):
+                self.device_combo.addItem(f"[{d.index}] {d.name} (output loopback)", d.index)
+        else:
+            for d in list_devices("input"):
+                if d.is_loopback and d.backend == "soundcard":
+                    continue
+                label = f"[{d.index}] {d.name}"
+                if d.is_loopback:
+                    label += " [loopback]"
+                self.device_combo.addItem(label, d.index)
+
         if current is not None:
             idx = self.device_combo.findData(current)
             if idx >= 0:
@@ -158,19 +246,19 @@ class TransmitterWindow(QMainWindow):
         idx = self.device_combo.findData(device_id)
         if idx >= 0:
             self.device_combo.setCurrentIndex(idx)
-        else:
-            # try by name string
-            for i in range(self.device_combo.count()):
-                text = self.device_combo.itemText(i).lower()
-                if str(device_id).lower() in text:
-                    self.device_combo.setCurrentIndex(i)
-                    break
+            return
+        for i in range(self.device_combo.count()):
+            if str(device_id).lower() in self.device_combo.itemText(i).lower():
+                self.device_combo.setCurrentIndex(i)
+                break
 
     def _collect_cfg(self) -> dict[str, Any]:
+        mode, source, _label, _hint = self._mode_meta()
         cfg = {
             "receiver_host": self.host_edit.text().strip(),
             "receiver_port": int(self.port_spin.value()),
-            "source": self.source_combo.currentData(),
+            "source": source,
+            "source_mode": mode,
             "device_id": self.device_combo.currentData(),
             "sample_rate": int(self.rate_spin.value()),
             "channels": int(self.channels_spin.value()),
@@ -182,6 +270,8 @@ class TransmitterWindow(QMainWindow):
 
     @Slot()
     def start_stream(self) -> None:
+        if self.capture is not None:
+            return
         try:
             cfg = self._collect_cfg()
         except ValueError as exc:
@@ -200,6 +290,13 @@ class TransmitterWindow(QMainWindow):
             self.capture = None
             return
         self._set_running(True)
+        if self.tray:
+            self.tray.showMessage(
+                "LAN Audio Transmitter",
+                f"Streaming to {cfg['receiver_host']}:{cfg['receiver_port']}",
+                QSystemTrayIcon.MessageIcon.Information,
+                2500,
+            )
 
     @Slot()
     def stop_stream(self) -> None:
@@ -208,12 +305,12 @@ class TransmitterWindow(QMainWindow):
             self.capture = None
         self._set_running(False)
         self.status_label.setText("Stopped")
+        self._set_link_ui("idle")
 
     def _set_running(self, running: bool) -> None:
         self.start_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         self.save_btn.setEnabled(not running)
-        form_enabled = not running
         for w in (
             self.host_edit,
             self.port_spin,
@@ -225,7 +322,7 @@ class TransmitterWindow(QMainWindow):
             self.block_spin,
             self.bind_edit,
         ):
-            w.setEnabled(form_enabled)
+            w.setEnabled(not running)
         if running:
             self.timer.start()
         else:
@@ -263,22 +360,70 @@ class TransmitterWindow(QMainWindow):
     def _on_error(self, msg: str) -> None:
         self.status_label.setText(msg)
 
+    def _set_link_ui(self, state: str) -> None:
+        colors = {
+            "idle": ("#757575", "Receiver: idle"),
+            "connecting": ("#F9A825", "Receiver: connecting…"),
+            "connected": ("#2E7D32", "Receiver: connected"),
+            "lost": ("#C62828", "Receiver: no response"),
+        }
+        color, text = colors.get(state, colors["idle"])
+        self.link_dot.setStyleSheet(f"color: {color}; font-size: 18px;")
+        self.link_label.setText(text)
+        if self.tray:
+            connected = True if state == "connected" else False if state in ("lost", "connecting") else None
+            if state == "idle":
+                connected = None
+            self.tray.setIcon(make_status_icon(connected if state != "connecting" else False))
+            self.tray.setToolTip(f"LAN Audio Transmitter — {text}")
+
     @Slot()
     def _update_stats(self) -> None:
         if self.capture is None:
             return
         s = self.capture.sender
+        self._set_link_ui(s.link_state)
         self.stats_label.setText(
-            f"packets={s.packets_sent}  bytes={s.bytes_sent}  seq={s.seq}"
+            f"packets={s.packets_sent}  bytes={s.bytes_sent}  seq={s.seq}  link={s.link_state}"
         )
 
-    def closeEvent(self, event) -> None:  # noqa: N802
+    def _show_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    @Slot()
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self._show_from_tray()
+
+    def _quit_app(self) -> None:
+        self._force_quit = True
         self.stop_stream()
-        super().closeEvent(event)
+        if self.tray:
+            self.tray.hide()
+        QApplication.instance().quit()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._force_quit or self.tray is None:
+            self.stop_stream()
+            event.accept()
+            return
+        event.ignore()
+        self.hide()
+        if self.tray:
+            self.tray.showMessage(
+                "LAN Audio Transmitter",
+                "Still running in the tray. Right-click the icon to Quit.",
+                QSystemTrayIcon.MessageIcon.Information,
+                2500,
+            )
 
 
 def run_gui(cfg: dict[str, Any], config_path: Path | None = None) -> int:
     app = QApplication.instance() or QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(make_app_icon())
     win = TransmitterWindow(cfg, config_path=config_path)
     win.show()
     return app.exec()
